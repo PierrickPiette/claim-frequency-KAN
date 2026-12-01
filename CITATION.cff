@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the paper it accompanies."
+title: "Reproduction code: Between GAMs and Neural Networks: Kolmogorov-Arnold Networks for Claim Frequency Modeling"
+type: software
+license: MIT
+version: 1.0.0
+authors:
+  - family-names: Piette
+    given-names: Pierrick
+    orcid: "https://orcid.org/0000-0002-2769-5880"
+    affiliation: "Laboratoire LIRSA, Conservatoire National des Arts et Métiers, Paris, France; Hestialytics, Bois-Colombes, France"

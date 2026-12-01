@@ -1,0 +1,223 @@
+# Settings of the 13 models of the main table of the paper.
+# The values are those of the runs reported in the paper: changing them gives other results.
+# Paths are relative to the repository root. The `quick` section at the end overrides some
+# values for a fast check of the whole chain (outputs in results_quick/, see README).
+
+paths:
+  raw: data/raw/freMTPL2freq.parquet
+  processed: data/processed
+  results: results
+
+columns:
+  id: IDpol
+  target: ClaimNb
+  exposure: Exposure
+
+# ---------------------------------------------------------------------------- data
+data:
+  # SHA-256 of the raw file used in the paper.
+  sha256: b8ddbfa264865593cb64a30316fa8a7d9e9883609fe21590ac172190c9d236ec
+  # Learn / test: fixed split shipped with the file (same split as Wuthrich & Merz, 2023).
+  learn_test_column: LearnTest
+  # Train / validation: random 10% split of the learn set.
+  val_size: 0.1
+  random_state: 125548
+  # Scalers of the common feature set fitted on learn (train + validation), as in the FNN example
+  # of the AI Tools for Actuaries material; the test set is never used.
+  fit_on: learn
+  clip_upper: {VehAge: 20, DrivAge: 90, BonusMalus: 150, VehPower: 15}
+  density_log_decimals: 2
+  # Nominal features stored as integer codes (last columns); every model one-hot encodes them.
+  categorical_code_columns: [VehBrand, Region]
+
+# Seeds of the stochastic models (FNN, CANN, KANs).
+seeds: [1, 2, 3, 4, 5]
+
+# ---------------------------------------------------------------------------- GLMs
+glm:
+  # Actuarial feature set; GLM2 is the reference GLM (baseline of the CANN).
+  GLM2: [DrivAgeGLM, BonusMalusGLM, VehBrand, VehGas, DensityGLM, VehAgeGLM, VehPowerGLM]
+  GLM3: [DrivAgeGLM, BonusMalusGLM, VehBrand, VehGas, DensityGLM, VehAgeGLM, Region, VehPowerGLM, AreaGLM]
+
+# ---------------------------------------------------------------------------- GAM
+gam:
+  variant: GAM-val
+  # Cubic P-splines, equally spaced knots, second-order difference penalty (n_segments intervals).
+  smooths:
+    VehAge: {n_segments: 10}
+    DrivAge: {n_segments: 20}
+    BonusMalus: {n_segments: 20}
+    VehPower: {n_segments: 8}
+    Area: {n_segments: 4}
+    Density: {n_segments: 20}        # log(Density)
+  linear: [VehGas]
+  factors: [VehBrand, Region]
+  criterion: validation              # smoothing parameters chosen on the validation deviance
+  factor_penalty: none               # factors unpenalized (treatment coding)
+  log_lambda_bounds: [-12.0, 15.0]
+
+# ---------------------------------------------------------------------------- FNN and CANN
+fnn:
+  hidden_layers: [20, 15, 10]        # tanh units
+  batch_size: 5000
+  n_epochs: 200
+  patience: 30                       # early stopping on the validation loss
+  shuffle: false                     # fixed batch order
+  balance: {lr: 0.0023, n_epochs: 50}   # balance-property adjustment of the output layer
+  torch_threads: null                # null = PyTorch default (14 in the runs of the paper)
+  cann_baseline: GLM2
+
+# ---------------------------------------------------------------------------- KANs
+kan:
+  models:
+    KAN-additive: {name: kan_additive, hidden_layers: []}   # width [40, 1]
+    KAN-onehot: {name: kan_onehot, hidden_layers: [5]}     # width [40, 5, 1]
+  grid: 5
+  lr: 0.01
+  spline_order: 3
+  grid_eps: 1.0                      # uniform grids
+  grid_sample_size: 20000            # training subsample of the grid updates
+  grid_update_epochs: [0, 1, 2, 5, 10, 20]
+  batch_size: 5000
+  n_epochs: 200
+  patience: 30
+  shuffle: false
+  balance: true                      # intercept corrected for the balance property
+  # Parallel jobs: n_workers processes with torch_threads threads each. The results depend on
+  # torch_threads (3 in the paper); n_workers only changes the run time.
+  n_workers: 5
+  torch_threads: 3
+
+# ---------------------------------------------------------------------------- pruning
+pruning:
+  sample_size: 100000                # training subsample: attribution scores, removal constants
+  sample_seed: 2026
+  finetune: {lr: 0.002, n_epochs: 8, patience: 2, batch_size: 5000, balance: true}
+  n_workers: 6
+  torch_threads: 3
+  KAN-additive:
+    name: kan_additive_pruned
+    attr:
+      variant: KAN-additive-pruned-attr
+      path: n_edges                  # one point per number of retained edges
+      n_keep: all                    # 40 down to 0
+      node_ratio: 0.3333333333
+    dev:
+      variant: KAN-additive-pruned-dev
+      checkpoints: all               # a fine-tuned point after every removal
+      batch_fraction: 0.0            # one edge removed per step
+      chunk_size: 50000
+    selection:
+      rule: one_se_bootstrap         # tolerance: bootstrap s.e. of the difference with KAN-additive
+      bootstrap: {n_boot: 2000, seed: 0}
+      secondary: GLM2                # smallest additive KAN as accurate as GLM2 (reported only)
+  KAN-onehot:
+    name: kan_onehot_pruned
+    attr:
+      variant: KAN-pruned-attr
+      path: threshold
+      edge_thresholds: [0.0, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.0175, 0.02, 0.025, 0.03,
+                        0.04, 0.05, 0.075, 0.1, 0.2]
+      node_ratio: 0.3333333333       # node threshold = edge threshold x node_ratio
+    dev:
+      variant: KAN-pruned-dev
+      checkpoints: [205, 190, 175, 160, 145, 130, 115, 100, 90, 80, 70, 60, 50, 45, 40, 35, 30, 25, 20,
+                    16, 12, 8, 4, 0]
+      batch_fraction: 0.05           # share of the active edges removed per scoring step
+      chunk_size: 50000
+    selection:
+      rule: one_sd                   # tolerance: s.d. of KAN-onehot over the seeds
+
+# ---------------------------------------------------------------------------- symbolic regression
+symbolic:
+  # Retained pruned models made symbolic. The pruned additive KAN is the same model for both
+  # criteria; it is taken from the dev path and named after the pruned model.
+  sources:
+    - {source: KAN-additive, methods: [dev], name: KAN-additive-pruned}
+    - {source: KAN-onehot, methods: [attr, dev]}
+  sample_size: 5000                  # training subsample on which the edges are fitted
+  sample_seed: 2026
+  lib: ["x", "x^2", "x^3", "exp", "log", "sqrt", "tanh", "gaussian"]
+  domain_margin: 0.1
+  r2_threshold: 0.99                 # simplest function with R^2 >= 0.99, else the best R^2
+  a_range: [-10, 10]
+  b_range: [-10, 10]
+  grid_number: 101
+  iteration: 3
+  transforms: {Density: log}
+  n_significant: 4                   # significant digits of the formulas
+  finetune: {lr: 0.002, n_epochs: 8, patience: 2, batch_size: 5000, balance: true}
+  n_workers: 5
+  torch_threads: 3
+
+# ---------------------------------------------------------------------------- paired bootstrap tests
+bootstrap:
+  n_boot: 2000
+  seed: 2026
+  # [model, reference]: difference model minus reference, per seed (negative: model better). These are the tests
+  # quoted in the paper: Table 4 (Section 5) and Sections 6.2 to 6.5.
+  pairs:
+    # Table 4: benchmarks and unpruned KANs
+    - [GLM3, GLM2]
+    - [GAM-val, GLM2]
+    - [GAM-val, GLM3]
+    - [KAN-additive, GLM2]
+    - [FNN-onehot, GLM2]
+    - [CANN-onehot, GLM2]
+    - [KAN-onehot, GLM2]
+    - [GAM-val, KAN-additive]
+    - [CANN-onehot, FNN-onehot]
+    - [KAN-onehot, FNN-onehot]
+    - [KAN-onehot, CANN-onehot]
+    - [KAN-additive, FNN-onehot]
+    - [KAN-additive, CANN-onehot]
+    - [KAN-additive, KAN-onehot]
+    # Section 6.2: pruned additive KAN
+    - [KAN-additive-pruned-dev, KAN-additive]
+    - [KAN-additive-pruned-dev, GLM2]
+    - [GAM-val, KAN-additive-pruned-dev]
+    - [KAN-additive-pruned-dev, FNN-onehot]
+    - [KAN-additive-pruned-dev, CANN-onehot]
+    - [KAN-additive-pruned-dev, KAN-onehot]
+    - [KAN-additive-pruned-dev, KAN-pruned-dev]
+    # Section 6.3: pruned KAN with one hidden layer
+    - [KAN-pruned-attr, KAN-onehot]
+    - [KAN-pruned-dev, KAN-onehot]
+    - [KAN-pruned-attr, GLM2]
+    - [KAN-pruned-dev, GLM2]
+    - [KAN-pruned-attr, FNN-onehot]
+    - [KAN-pruned-dev, FNN-onehot]
+    # Section 6.4: closed forms
+    - [KAN-additive-pruned-symbolic-r2, KAN-additive-pruned-dev]
+    - [KAN-additive-pruned-symbolic-r2, GLM2]
+    - [KAN-pruned-attr-symbolic-r2, KAN-pruned-attr]
+    - [KAN-pruned-dev-symbolic-r2, KAN-pruned-dev]
+    - [KAN-pruned-attr-symbolic-r2, GLM2]
+    - [KAN-pruned-dev-symbolic-r2, GLM2]
+    - [KAN-additive-pruned-symbolic-r2, KAN-pruned-attr-symbolic-r2]
+    - [KAN-additive-pruned-symbolic-r2, KAN-pruned-dev-symbolic-r2]
+    - [KAN-pruned-attr-symbolic-r2, FNN-onehot]
+    - [KAN-pruned-attr-symbolic-r2, CANN-onehot]
+    - [KAN-pruned-dev-symbolic-r2, FNN-onehot]
+    - [KAN-pruned-dev-symbolic-r2, CANN-onehot]
+    # Section 6.5: accuracy and size
+    - [KAN-pruned-dev, KAN-additive]
+
+# ---------------------------------------------------------------------------- quick mode
+# Fast check that every notebook runs (minutes instead of hours). The numbers are meaningless.
+quick:
+  paths: {results: results_quick}
+  seeds: [1, 2]
+  fnn: {n_epochs: 3}
+  kan: {n_epochs: 3, grid_update_epochs: [0, 1]}
+  pruning:
+    finetune: {n_epochs: 1}
+    KAN-additive:
+      attr: {n_keep: [40, 20, 9]}
+      dev: {checkpoints: [40, 9], batch_fraction: 0.5}
+      selection: {bootstrap: {n_boot: 50}}
+    KAN-onehot:
+      attr: {edge_thresholds: [0.0, 0.03]}
+      dev: {checkpoints: [205, 30], batch_fraction: 0.5}
+  symbolic: {sample_size: 500, grid_number: 11, iteration: 1, finetune: {n_epochs: 1}}
+  bootstrap: {n_boot: 50}
